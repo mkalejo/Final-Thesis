@@ -1,0 +1,133 @@
+function [u, error, u_diff, u_exact, x_elem, x_all, A] = main_driver(N, M, x_1, x_N, a, mu, alpha, beta, sigma_L, sigma_R, p, boundary_type, SAT_type, cmp_type, BC, MMS_fcn, check_BC, SBP_type, transform, slv_eqn)
+%{
+Description:
+
+Inputs:
+    N = A vector containing the number of nodes in each sub-domain/element
+    M = Number of elements to consider
+    x_1 = A vector, containing the starting node of each sub-domain
+    x_N = A vector, containing the end node of each sub-domain
+    BC = Specifies boundary function (if any. if not input = [])
+    a = Wave speed
+    mu = diffusion coefficient 
+    p = Degree of approximation
+        boundary_type = Specifies boundary type, 'boundary function' or
+        'periodic'
+    alpha = 1x2 vector containing the alpha weight. First row is the left 
+            boundary. Second row is the right boundary.
+    beta = 1x2 vector containing the alpha weight. First row is the left 
+            boundary. Second row is the right boundary.
+
+    Note: 
+        * For LG, it is assumed that only a scalar value is defined for the 
+          domain range
+        * For LG, N is a scalar indicating the number of nodes in each
+        elem, which is identical 
+
+Intermediaries:
+uniform_1D_x_axis.m
+    x = A structure containing all the discretize elements. Is a
+    structures since each element may not neccesarily have the same length.
+    Where each field name is an element, where it is a assigned a vector
+    of arbitrary size defined by x_1 and x_N for the corresponding
+    sub-domain
+
+CSBP_operators_elem.m
+    D = A structure, containing the D matrix (differential operator)
+        for all elements
+    e1 = A structure, containing the e1 vector for all elements
+    eN = A structure, containing the eN vector for all elements
+    Q = A structure, containing the Q matrix (quadrature-weighted 
+        derivative) for all elements 
+    H = A structure, containing the H matrix (mimics quadrature rule) 
+        for all elements
+
+transform_comp_dom
+%}
+
+    % Define computational domain 
+    xi_1 = -1;
+    xi_N = 1;
+
+    % forcing term 
+    forcing = struct();
+    
+    % Solving for SBP operators for each element
+    if SBP_type == "CSBP"
+        % Discretizing the domain into elements
+        [x_elem, x_all,~, ~, h_nodes, h_elem] = uniform_1D_x_axis(N, M, x_1, x_N);
+        [D_x,e1, eN,~,H_x] = CSBP_operators_elem(N, M, h_nodes, p);
+    elseif SBP_type == "GSBP LG"
+        N = p+1;
+        % Define points based on classic Legendre poly 
+        [xi] = non_uniform_LG_x_axis(p, M);
+        [D_xi,e1, eN,~,H_xi] = GSBP_LG_operators_elem(N, M, p, xi);
+    end
+    
+    % Transform computational domain to physical domain
+    if transform == true
+        [D_x,H_x,~, ~, x_all, x_elem, h_elem] = transform_comp_dom(x_1, x_N, xi_1, xi_N, xi, D_xi, H_xi,N, M, e1, eN);
+        % correct sigma values 
+        correction = 10*mu/h_elem;
+        sigma_L(1) = sigma_L(1) - correction;
+        sigma_R(1) = sigma_R(1) - correction;
+    end
+ 
+
+    if slv_eqn == "CD" % Convection diffusion
+        u_exact = zeros(N*M, 1);
+    
+        % Compare exact solution or use method of manufactured solution
+        if cmp_type ~= "MMS"
+            % Checking provided BC
+            [BC] = check_BC_fcn(x_1, x_N, alpha, beta, BC, a, mu);
+            [u_exact] = exact_soln(x_1, x_N, alpha, beta, BC, x_all, a, mu);
+        else 
+            [forcing, BC, fcn] = MMS_calc(MMS_fcn, x_elem, x_1, x_N, a, mu, alpha, beta, M);
+            for i = 1:M
+                fieldName = sprintf('elem_%d', i);
+                u_exact((i-1)*N + 1 : i*N, 1) = fcn.(fieldName);
+            end
+        end
+
+        [u, A, ~, H_x_global] = solve_linear_convection_diffusion(M, N, a, mu, alpha, beta, boundary_type, SAT_type, cmp_type, BC, D_x, H_x, e1, eN, h_elem, sigma_L, sigma_R, forcing, MMS_fcn);
+        
+    else % Linear convection
+        [forcing, u_exact, BC] = exact_soln_func(N, M, x_1, x_N, x_elem, a);
+        [u, A, ~, H_x_global] = solve_linear_convection(N, M, a, BC, H_x, D_x, e1, eN, forcing);
+    end
+    [error, u_diff] = soln_error(H_x_global, u_exact,u);
+
+    % === DIAGNOSTIC BLOCK — paste into main_driver after the solve, before soln_error ===
+    % Check what the boundary SAT actually enforces for M=1
+%     D_x  = D_x.elem_1;
+%     Hx  = H_x.elem_1;
+%     e1  = e1.elem_1;
+%     eN  = eN.elem_1;
+%     tau_test = [-1; -1];
+%     
+%     % The SAT weakly enforces: alpha*e1'*u + beta*e1'*D_x*u = BC(1)
+%     % Check what e1'*u and e1'*D_x*u give for the exact solution
+%     u_ex = u_exact;
+%     
+%     % Extrapolated boundary values
+%     u_left_extrap  = e1' * u_ex;
+%     u_right_extrap = eN' * u_ex;
+%     
+%     % Extrapolated derivative values  
+%     du_left_extrap  = e1' * D_x * u_ex;
+%     du_right_extrap = eN' * D_x * u_ex;
+%     
+%     fprintf('=== Boundary extrapolation check ===\n')
+%     fprintf('e1^T * u_exact        = %.6f  (extrapolated u at x=0)\n', u_left_extrap)
+%     fprintf('e1^T * D_x * u_exact   = %.6f  (extrapolated u'' at x=0)\n', du_left_extrap)
+%     fprintf('Robin residual left:  alpha*u + beta*u'' = %.6f, should be %.6f\n', ...
+%         alpha(1)*u_left_extrap + beta(1)*du_left_extrap, BC(1))
+%     
+%     fprintf('\nrR^T * u_exact        = %.6f  (extrapolated u at x=1)\n', u_right_extrap)
+%     fprintf('eN^T * D_x * u_exact   = %.6f  (extrapolated u'' at x=1)\n', du_right_extrap)
+%     fprintf('Robin residual right: alpha*u + beta*u'' = %.6f, should be %.6f\n', ...
+%         alpha(2)*u_right_extrap + beta(2)*du_right_extrap, BC(end))
+    
+    
+end

@@ -1,0 +1,178 @@
+function [forcing, BC, fcn] = MMS_calc(MMS_fcn, x, x_1, x_N, a, mu, alpha, beta, M, slv_eqn)
+%{
+Description:
+    Calculates the forcing function for the method of manufactured
+    solutions. The variable 'fcn' is also recycled as the exact solution
+    in main_driver.
+Inputs:
+    MMS_fcn = string specifying manufactured solution type
+    x       = struct of physical nodes per element
+    a       = advection speed
+    mu      = diffusion coefficient
+    alpha   = [alpha_L; alpha_R] Robin coefficients
+    beta    = [beta_L;  beta_R]  Robin coefficients
+    M       = number of elements
+    BC      = initial BC guess (will be overwritten)
+Outputs:
+    forcing = struct of forcing terms per element (not scaled by H^-1)
+    BC      = corrected boundary values from manufactured solution
+    fcn     = struct of exact solution values per element
+%}
+
+    forcing = struct();
+    fcn     = struct();
+
+    % Save boundary values for BC computation
+    fcn_prime_left  = 0;
+    fcn_prime_right = 0;
+    fcn_left        = 0;
+    fcn_right       = 0;
+
+    for i = 1:M
+        fieldName = sprintf('elem_%d', i);
+        xi = x.(fieldName);
+
+        if MMS_fcn == "Quadratic"
+            fcn.(fieldName)  = xi.^2;
+            fcn_prime        = 2*xi;
+            fcn_double_prime = 2*ones(size(xi));
+
+            % Save boundary values from first and last element
+            if i == 1
+                fcn_left       = x_1.^2;
+                fcn_prime_left = 2*x_1;
+            elseif i == M
+                fcn_right       = x_N.^2;
+                fcn_prime_right = 2*x_N;
+            end
+
+        elseif MMS_fcn == "Asymptotic"
+            % Asymptote at right boundary x_N
+            % u(x) = 1/(x - x_N), singular at x = x_N
+            denom              = x_N-xi;
+            fcn.(fieldName)  = 1 ./ denom;
+%             xi
+%             fcn.(fieldName)
+%             fcn.(fieldName)(~isfinite(fcn.(fieldName))) = NaN;
+            fcn_prime        = -1 ./ denom.^2;
+            fcn_double_prime =  2 ./ denom.^3;
+
+            % Save boundary values from first and last element
+            if i == 1
+                fcn_left       = 1 ./(x_N-x_1);
+                fcn_prime_left = (1 ./(x_N-x_1)).^2;
+            elseif i == M
+                fcn_right       = 1e3;
+                fcn_prime_right = 1e3;
+            end
+
+        elseif MMS_fcn == "Triangular Cusp"
+            fcn.(fieldName)  = abs(xi - 0.5);
+            fcn_prime        = zeros(size(xi));
+            fcn_double_prime = zeros(size(xi));
+
+            % Derivative is -1 left of 0.5, +1 right of 0.5
+            fcn_prime(xi < 0.5)  = -1;
+            fcn_prime(xi > 0.5)  =  1;
+
+            % Derivative undefined at x=0.5
+            fcn_prime(xi == 0.5)        = 0;
+            fcn_double_prime(xi == 0.5) = 1e2;
+
+            if i == 1
+                fcn_left       = abs(x_1 - 0.5);
+                fcn_prime_left = -1;
+            elseif i == M
+                fcn_right       = abs(x_N - 0.5);
+                fcn_prime_right = 1;
+            end
+
+        elseif MMS_fcn == "Gaussian Bump"
+            sig              = 0.1;
+            fcn.(fieldName)  = exp(-(xi - 0.5).^2 / (2*sig^2));
+            fcn_prime        = -(xi - 0.5) / sig^2 .* fcn.(fieldName);
+            fcn_double_prime = ((xi - 0.5).^2 / sig^4 - 1/sig^2) .* fcn.(fieldName);
+
+            if i == 1
+                fcn_left       = exp(-(x_1 - 0.5)^2 / (2*sig^2));
+                fcn_prime_left = -(x_1 - 0.5) / sig^2 * fcn_left;   % use fcn_left, not fcn.(fieldName)
+            elseif i == M
+                fcn_right       = exp(-(x_N - 0.5)^2 / (2*sig^2));
+                fcn_prime_right = -(x_N - 0.5) / sig^2 * fcn_right;  % use fcn_right, not fcn.(fieldName)
+            end
+        elseif MMS_fcn == "Circle family"
+        
+            p_exp = 100; % <-- set p = 1,2,3,... as needed
+        
+            fcn.(fieldName) = sqrt(1 - xi.^p_exp);
+        
+            fcn_prime = -(p_exp/2) * xi.^(p_exp-1) ./ sqrt(1 - xi.^p_exp);
+        
+            fcn_double_prime = ...
+                -(p_exp/2) * ((p_exp-1)*xi.^(p_exp-2)./sqrt(1 - xi.^p_exp) + ...
+                (p_exp/2)*xi.^(2*p_exp-2)./(1 - xi.^p_exp).^(3/2));
+        
+            if i == 1
+                fcn_left = sqrt(1 - x_1^p_exp);
+                fcn_prime_left = -(p_exp/2) * x_1^(p_exp-1) / sqrt(1 - x_1^p_exp);
+            elseif i == M
+                % Clip x slightly for the boundary evaluation to avoid Inf
+                x_clip = min(x_N, 1 - 1e-4); 
+                fcn_right = sqrt(1 - x_clip^p_exp);
+                fcn_prime_right = -(p_exp/2) * x_clip^(p_exp-1) / sqrt(1 - x_clip^p_exp);
+            end
+        elseif MMS_fcn == "Squiggle 1"
+            % f(x) = (x - 0.5)^(1/3)
+            
+            % Standard clipping for SBP-SAT MMS verification
+            eps_clip = 1e-7; 
+            
+            % --- 1. The Function: f(x) ---
+            % nthroot is essential here to return real roots for negative bases 
+            % and avoid complex number warnings during plotting.
+            fcn.(fieldName) = nthroot(xi - 0.5, 3);
+            
+            % --- 2. Create clipped distance for derivatives ---
+            % This prevents division by zero if a grid point hits 0.5 exactly.
+            diff = xi - 0.5;
+            mask = abs(diff) < eps_clip;
+            diff_safe = diff;
+            diff_safe(mask) = sign(diff(mask) + eps_clip) * eps_clip; % Preserve side of singularity
+            
+            % --- 3. First Derivative: f'(x) = (1/3)(x - 0.5)^(-2/3) ---
+            % Since the numerator of the power (2) is even, this is always positive.
+            fcn_prime = (1/3) * (abs(diff_safe)).^(-2/3);
+            
+            % --- 4. Second Derivative: f''(x) = -(2/9)(x - 0.5)^(-5/3) ---
+            % Use sign() to correctly mirror the odd power (-5/3) across x=0.5.
+            fcn_double_prime = -(2/9) * sign(diff_safe) .* (abs(diff_safe)).^(-5/3);
+            
+            % --- 5. Boundary Evaluations ---
+            if i == 1
+                % Left boundary evaluation
+                dL = x_1 - 0.5;
+                if abs(dL) < eps_clip, dL = sign(dL + eps_clip) * eps_clip; end
+                
+                fcn_left = nthroot(x_1 - 0.5, 3);
+                fcn_prime_left = (1/3) * (abs(dL))^(-2/3);
+                
+            elseif i == M
+                % Right boundary evaluation
+                dR = x_N - 0.5;
+                if abs(dR) < eps_clip, dR = sign(dR + eps_clip) * eps_clip; end
+                
+                fcn_right = nthroot(x_N - 0.5, 3);
+                fcn_prime_right = (1/3) * (abs(dR))^(-2/3);
+            end
+    end
+
+    % Compute correct BCs from manufactured solution
+    if slv_eqn == "CD"
+        BC = [alpha(1)*fcn_left  + beta(1)*fcn_prime_left; ...
+              alpha(2)*fcn_right + beta(2)*fcn_prime_right];
+    elseif slv_eqn == "LC"
+        BC = [fcn_left; fcn_right];
+    end
+
+%     fprintf('MMS BC corrected to [%.6f, %.6f]\n', BC(1), BC(2))
+end
